@@ -1,16 +1,16 @@
 use super::api_client::{ApiClient, AuthMethod};
 use super::base::{
-    ConfigKey, ModelInfo, Provider, ProviderDef, ProviderMetadata, DEFAULT_PROVIDER_TIMEOUT_SECS,
+    ConfigKey, DEFAULT_PROVIDER_TIMEOUT_SECS, ModelInfo, Provider, ProviderDef, ProviderMetadata,
 };
 use super::embedding::{EmbeddingCapable, EmbeddingRequest, EmbeddingResponse};
 use super::errors::ProviderError;
 use super::formats::openai::{
-    create_request_with_options, get_usage, response_to_message, OpenAiFormatOptions,
+    OpenAiFormatOptions, create_request_with_options, get_usage, response_to_message,
 };
 use super::formats::openai_responses::{
-    create_responses_request, get_responses_usage, responses_api_to_message, ResponsesApiResponse,
+    ResponsesApiResponse, create_responses_request, get_responses_usage, responses_api_to_message,
 };
-use super::inventory::{config_secret_value, InventoryIdentityInput};
+use super::inventory::{InventoryIdentityInput, config_secret_value};
 use super::openai_compatible::{
     handle_response_openai_compat, handle_status, stream_openai_compat, stream_responses_compat,
 };
@@ -826,14 +826,63 @@ impl Provider for OpenAiProvider {
 }
 
 fn parse_custom_headers(s: String) -> HashMap<String, String> {
-    s.split(',')
-        .filter_map(|header| {
-            let mut parts = header.splitn(2, '=');
-            let key = parts.next().map(|s| s.trim().to_string())?;
-            let value = parts.next().map(|s| s.trim().to_string())?;
-            Some((key, value))
-        })
-        .collect()
+    let mut headers = HashMap::new();
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+
+    while i < len {
+        // Find '=' to split key from value
+        let eq_start = i;
+        while i < len && chars[i] != '=' {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let key: String = chars[eq_start..i].iter().collect::<String>();
+        let key = key.trim();
+        i += 1; // skip '='
+
+        let value;
+        if i < len && chars[i] == '"' {
+            // Quoted value: collect until closing quote
+            i += 1; // skip opening quote
+            let val_start = i;
+            while i < len && chars[i] != '"' {
+                i += 1;
+            }
+            value = chars[val_start..i].iter().collect::<String>();
+            if i < len {
+                i += 1; // skip closing quote
+            }
+            // Skip trailing comma
+            if i < len && chars[i] == ',' {
+                i += 1;
+            }
+        } else {
+            // Unquoted value: collect until next comma
+            let val_start = i;
+            while i < len && chars[i] != ',' {
+                i += 1;
+            }
+            value = chars[val_start..i]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_string();
+            // Skip comma
+            if i < len {
+                i += 1;
+            }
+        }
+
+        if !key.is_empty() {
+            headers.insert(key.to_string(), value);
+        }
+    }
+
+    headers
 }
 
 #[async_trait]
@@ -1224,5 +1273,30 @@ mod tests {
             msg.contains("dynamic_models: false"),
             "error message should mention dynamic_models: false; got: {msg}"
         );
+    }
+
+    #[test]
+    fn parse_custom_headers_simple() {
+        let headers = parse_custom_headers("key1=value1,key2=value2".to_string());
+        assert_eq!(headers.get("key1").unwrap(), "value1");
+        assert_eq!(headers.get("key2").unwrap(), "value2");
+    }
+
+    #[test]
+    fn parse_custom_headers_quoted_value_with_commas() {
+        let headers =
+            parse_custom_headers(r#"x-litellm-tags="tag1,tag2",x-other=plain"#.to_string());
+        assert_eq!(headers.get("x-litellm-tags").unwrap(), "tag1,tag2");
+        assert_eq!(headers.get("x-other").unwrap(), "plain");
+    }
+
+    #[test]
+    fn parse_custom_headers_mixed() {
+        let headers = parse_custom_headers(
+            r#"Authorization=Bearer token,x-tags="a,b,c",x-plain=hello"#.to_string(),
+        );
+        assert_eq!(headers.get("Authorization").unwrap(), "Bearer token");
+        assert_eq!(headers.get("x-tags").unwrap(), "a,b,c");
+        assert_eq!(headers.get("x-plain").unwrap(), "hello");
     }
 }
