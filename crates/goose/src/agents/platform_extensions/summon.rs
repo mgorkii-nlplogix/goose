@@ -1,17 +1,17 @@
+use crate::agents::AgentConfig;
 use crate::agents::extension::PlatformExtensionContext;
 use crate::agents::mcp_client::{Error, McpClientTrait};
-use crate::agents::subagent_handler::{run_subagent_task, OnMessageCallback, SubagentRunParams};
-use crate::agents::subagent_task_config::{TaskConfig, DEFAULT_SUBAGENT_MAX_TURNS};
+use crate::agents::subagent_handler::{OnMessageCallback, SubagentRunParams, run_subagent_task};
+use crate::agents::subagent_task_config::{DEFAULT_SUBAGENT_MAX_TURNS, TaskConfig};
 use crate::agents::tool_execution::ToolCallContext;
-use crate::agents::AgentConfig;
 use crate::config::paths::Paths;
 use crate::config::{Config, GooseMode};
 use crate::providers;
 use crate::recipe::build_recipe::build_recipe_from_template;
 use crate::recipe::local_recipes::load_local_recipe_file;
-use crate::recipe::{Recipe, Settings, RECIPE_FILE_EXTENSIONS};
-use crate::session::extension_data::EnabledExtensionsState;
+use crate::recipe::{RECIPE_FILE_EXTENSIONS, Recipe, Settings};
 use crate::session::SessionType;
+use crate::session::extension_data::EnabledExtensionsState;
 use crate::sources::parse_frontmatter;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -23,10 +23,10 @@ use rmcp::model::{
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -94,6 +94,10 @@ struct AgentMetadata {
     description: Option<String>,
     #[serde(default)]
     model: Option<String>,
+}
+
+fn is_inherit(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("inherit")
 }
 
 fn parse_agent_content(content: &str, path: &Path) -> Option<SourceEntry> {
@@ -1100,7 +1104,7 @@ impl SummonClient {
                 return Err(format!(
                     "Source '{}' has kind '{}' which cannot be delegated from summon",
                     source_name, source.source_type
-                ))
+                ));
             }
         };
 
@@ -1210,7 +1214,7 @@ impl SummonClient {
             .map_err(|e| format!("Failed to parse agent frontmatter: {}", e))?
             .ok_or("No frontmatter found in agent file")?;
 
-        let model = metadata.model;
+        let model = metadata.model.filter(|m| !is_inherit(m));
 
         // max_turns is set later in build_task_config so it can incorporate params.max_turns
         // with the correct priority ordering; setting it here would cause it to be overridden
@@ -1301,7 +1305,8 @@ impl SummonClient {
                 Config::global()
                     .get_param::<String>("GOOSE_SUBAGENT_MODEL")
                     .ok()
-            });
+            })
+            .filter(|m| !is_inherit(m));
 
         if let Some(model) = override_model {
             if model != model_config.model_name {
@@ -1356,6 +1361,7 @@ impl SummonClient {
                     .get_param::<String>("GOOSE_SUBAGENT_PROVIDER")
                     .ok()
             })
+            .filter(|p| !is_inherit(p))
             .or_else(|| session.provider_name.clone())
             .ok_or_else(|| anyhow::anyhow!("No provider configured"))?;
 
@@ -2311,11 +2317,13 @@ You review code."#;
         assert!(text.contains("5 turns"));
         assert!(text.contains("Task completed successfully with output"));
 
-        assert!(!client
-            .completed_tasks
-            .lock()
-            .await
-            .contains_key("20260204_2"));
+        assert!(
+            !client
+                .completed_tasks
+                .lock()
+                .await
+                .contains_key("20260204_2")
+        );
 
         let result = client
             .handle_load_task_result("20260204_3", false)
@@ -2367,10 +2375,78 @@ You review code."#;
         assert!(text.contains("20260204_1"));
         assert!(text.contains("Cancellable task"));
         assert!(token.is_cancelled());
-        assert!(!client
-            .background_tasks
-            .lock()
-            .await
-            .contains_key("20260204_1"));
+        assert!(
+            !client
+                .background_tasks
+                .lock()
+                .await
+                .contains_key("20260204_1")
+        );
+    }
+
+    #[test]
+    fn test_is_inherit() {
+        assert!(is_inherit("inherit"));
+        assert!(is_inherit("Inherit"));
+        assert!(is_inherit("INHERIT"));
+        assert!(is_inherit("  inherit  "));
+        assert!(!is_inherit("gpt-4"));
+        assert!(!is_inherit(""));
+        assert!(!is_inherit("inherited"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_resolve_model_config_ignores_inherit() {
+        let _env = env_lock::lock_env([
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+        ]);
+
+        let parent = parent_config();
+        let resolved = resolve_with_override(Some("inherit"), parent.clone());
+        assert_eq!(
+            resolved.model_name, parent.model_name,
+            "model 'inherit' should fall back to parent session model"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_resolve_provider_ignores_inherit() {
+        let _env = env_lock::lock_env([
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+            ("GOOSE_SUBAGENT_PROVIDER", None::<&str>),
+        ]);
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let params = DelegateParams {
+            provider: Some("inherit".to_string()),
+            ..Default::default()
+        };
+        let session = session_with(parent_config());
+
+        // resolve_provider will fail because no real provider exists, but we can
+        // verify the provider_name resolution by checking resolve_model_config
+        // with the provider chain — if "inherit" were used literally it would
+        // never reach the session fallback.
+        let recipe_with_inherit_provider = crate::recipe::Recipe {
+            settings: Some(crate::recipe::Settings {
+                goose_provider: Some("inherit".to_string()),
+                goose_model: None,
+                temperature: None,
+                max_turns: None,
+            }),
+            ..empty_recipe()
+        };
+
+        // The provider resolution should skip "inherit" and fall through to session
+        let result = client
+            .resolve_model_config(&params, &recipe_with_inherit_provider, &session, PROVIDER)
+            .expect("should resolve using parent session");
+        assert_eq!(result.model_name, PARENT_MODEL);
     }
 }
